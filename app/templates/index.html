@@ -95,7 +95,8 @@ standalone"></textarea>
     <div class="hint">
       每行一条：<code>A -&gt; B</code> 表示 A 依赖 B（B 为 A 的上游）；单独一行服务名表示无依赖服务；# 开头为注释。<br>
       也支持 JSON：<code>{"dependencies": {"A": ["B"]}}</code> 或 <code>{"edges": [["A","B"]]}</code>。<br>
-      校验与待确认期间，告警仍按原表处理；确认启用时按新表和当时故障状态补发通知；表中有环将被拒绝。
+      校验与待确认期间，故障/恢复仍按原表处理；确认启用时按新表和当时故障状态补发通知；表中有环将被拒绝。<br>
+      恢复上报只为该服务的直接/间接下游重新判断补发，同一次上报中共享上游只遍历一次，故障上游仍在则继续暂缓。
     </div>
     <div class="row" style="margin-top:8px">
       <button class="primary" onclick="submitTable()">提交并校验</button>

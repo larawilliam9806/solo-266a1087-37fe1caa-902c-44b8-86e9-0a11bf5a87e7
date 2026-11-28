@@ -11,11 +11,21 @@
 告警规则：
 1. 服务故障时，沿依赖链（传递闭包）查找仍处于故障的上游：
    有 -> 暂缓通知（抑制）；没有 -> 立即通知。
-2. 上游恢复后，为所有仍在故障且已无故障上游的服务补发通知。
-3. 依赖表提交后先校验（必须无环），校验通过进入"待确认"状态；
-   校验与待确认期间，告警仍按原表处理。
-4. 确认换表时，按整份新表 + 当时的故障状态决定补发哪些通知；
+2. 服务恢复时，只对该服务的直接或间接下游重新判断是否补发：
+   仍故障、本episode尚未通知、且在当前依赖表下已无故障上游的下游才补发；
+   与本次恢复无关链路上的故障服务不重新判断。
+3. 同一次补发中，多个下游共用的上游链路只遍历一次（整图单次 BFS 传播故障），
+   不按下游逐个重复做传递闭包；故障上游仍在的服务继续暂缓，
+   同一轮故障每个服务最多通知一次。
+4. 依赖表提交后先校验（必须无环），校验通过进入"待确认"状态；
+   校验与待确认期间，故障/恢复仍按原表（及其常驻索引）处理。
+   提交待确认表时即把反向依赖索引一并备好。
+5. 确认换表时，按整份新表 + 当时的故障状态决定补发哪些通知，
+   新表（含其依赖索引）、后续上报所用依赖数据与本次补发在同一把锁内原子生效；
    若换表失败（如确认时发现环），沿用原表，且本次换表不得留下任何通知。
+
+常驻辅助数据（反向邻接表）只随服务数 V 与依赖边数 E 线性增长（O(V+E)），
+不保存传递闭包这类超线性结构；所有传递计算均在请求内以线性遍历完成。
 """
 from __future__ import annotations
 
@@ -151,6 +161,85 @@ def parse_table_text(text: str) -> dict[str, set[str]]:
 
 
 # ---------------------------------------------------------------------------
+# 依赖图：正向依赖 + 常驻反向邻接索引（空间 O(V+E)，不保存传递闭包）
+# ---------------------------------------------------------------------------
+
+class DependencyGraph:
+    """一份依赖表的常驻数据。
+
+    - deps:     正向邻接，服务 -> 其直接上游集合。
+    - reverse:  反向邻接，上游 -> 直接依赖它的下游集合。
+    两者条目数之和为 O(V+E)，随服务数与依赖边数线性增长。
+    """
+
+    __slots__ = ("deps", "reverse")
+
+    def __init__(self, deps: dict[str, set[str]]):
+        self.deps: dict[str, set[str]] = deps
+        self.reverse: dict[str, set[str]] = {svc: set() for svc in deps}
+        for svc, ups in deps.items():
+            for up in ups:  # 规范化后的 deps 已保证 up 是图中节点
+                self.reverse[up].add(svc)
+
+    def downstream_closure(self, service: str) -> set[str]:
+        """返回 service 的全部直接/间接下游（不含 service 自身）。
+
+        沿反向邻接做一次 BFS，每个节点至多入队一次：O(V+E)。
+        """
+        affected: set[str] = set()
+        queue = [service]
+        head = 0
+        while head < len(queue):
+            node = queue[head]
+            head += 1
+            for down in self.reverse.get(node, ()):
+                if down not in affected:
+                    affected.add(down)
+                    queue.append(down)
+        return affected
+
+    def blocked_downstreams(
+        self, status: dict[str, str], scope: set[str] | None = None
+    ) -> set[str]:
+        """找出仍被某个故障上游（含传递上游）压住的服务。
+
+        从当前所有故障服务出发，沿反向邻接做整图单次 BFS，把故障沿
+        "上游 -> 下游" 方向传播一遍：被传播到的节点即存在故障上游。
+        每个节点、每条边在同一次判断中至多经过一次，多个下游共用的
+        上游链路不会被反复遍历。scope 给定时只保留该范围内的结果。
+        复杂度 O(V+E)，辅助空间 O(V)。
+        """
+        blocked: set[str] = set()
+        queue = [svc for svc, st in status.items() if st == STATUS_FAULT]
+        head = 0
+        while head < len(queue):
+            node = queue[head]
+            head += 1
+            for down in self.reverse.get(node, ()):
+                if down not in blocked:
+                    blocked.add(down)
+                    queue.append(down)
+        if scope is not None:
+            blocked &= scope
+        return blocked
+
+    def fault_upstreams(self, service: str, status: dict[str, str]) -> set[str]:
+        """沿正向依赖链找出 service 当前处于故障状态的传递上游。"""
+        seen: set[str] = set()
+        bad: set[str] = set()
+        stack = list(self.deps.get(service, ()))
+        while stack:
+            node = stack.pop()
+            if node in seen:
+                continue
+            seen.add(node)
+            if status.get(node, STATUS_OK) == STATUS_FAULT:
+                bad.add(node)
+            stack.extend(self.deps.get(node, ()))
+        return bad
+
+
+# ---------------------------------------------------------------------------
 # 通知与告警中心
 # ---------------------------------------------------------------------------
 
@@ -173,28 +262,32 @@ class AlertCenter:
     def reset(self) -> None:
         with self._lock:
             self.status: dict[str, str] = {}
-            self.active_table: dict[str, set[str]] = {}
-            self.pending_table: dict[str, set[str]] | None = None
+            self._active_graph: DependencyGraph = DependencyGraph({})
+            self._pending_graph: DependencyGraph | None = None
             self.notified: set[str] = set()
             self.inbox: list[Notification] = []
             self._next_id = 1
 
+    # ---- 表对象与旧 dict 视图（兼容外部按 dict 读取/注入的用法） ----
+
+    @property
+    def active_table(self) -> dict[str, set[str]]:
+        return self._active_graph.deps
+
+    @property
+    def pending_table(self) -> dict[str, set[str]] | None:
+        return None if self._pending_graph is None else self._pending_graph.deps
+
+    @pending_table.setter
+    def pending_table(self, deps: dict[str, set[str]] | None) -> None:
+        """直接注入待确认表（含环等失败路径测试用），索引随表一并构建。"""
+        self._pending_graph = None if deps is None else DependencyGraph(deps)
+
     # ---- 内部工具（调用方须持锁） ----
 
-    def _fault_upstreams(self, service: str, table: dict[str, set[str]]) -> set[str]:
+    def _fault_upstreams(self, service: str, graph: DependencyGraph) -> set[str]:
         """沿依赖链（传递闭包）找出当前处于故障状态的上游。"""
-        seen: set[str] = set()
-        bad: set[str] = set()
-        stack = list(table.get(service, ()))
-        while stack:
-            node = stack.pop()
-            if node in seen:
-                continue
-            seen.add(node)
-            if self.status.get(node, STATUS_OK) == STATUS_FAULT:
-                bad.add(node)
-            stack.extend(table.get(node, ()))
-        return bad
+        return graph.fault_upstreams(service, self.status)
 
     def _notify(self, service: str, reason: str) -> Notification | None:
         """发送通知；同一故障episode内已通知过则跳过。"""
@@ -212,15 +305,26 @@ class AlertCenter:
         self.inbox.append(note)
         return note
 
-    def _catch_up(self, table: dict[str, set[str]], reason: str) -> list[str]:
-        """为所有仍在故障、未被通知且已无故障上游的服务补发通知。"""
+    def _catch_up_downstreams(self, recovered: str, graph: DependencyGraph) -> list[str]:
+        """恢复补发：只为 recovered 的直接/间接下游重新判断。
+
+        1. 反向 BFS 取下游闭包（每个节点至多访问一次）；
+        2. 整图单次故障传播 BFS 判定闭包内仍被故障上游压住的服务
+           （共用上游链路只遍历一次）；
+        3. 仍故障、本episode未通知且未被压住的下游才补发，
+           故障上游仍在的继续暂缓，同一轮故障最多通知一次。
+        """
+        affected = graph.downstream_closure(recovered)
+        if not affected:
+            return []
+        blocked = graph.blocked_downstreams(self.status, affected)
         sent: list[str] = []
-        for svc in sorted(self.status):
-            if self.status[svc] != STATUS_FAULT or svc in self.notified:
+        for svc in sorted(affected):
+            if self.status.get(svc, STATUS_OK) != STATUS_FAULT or svc in self.notified:
                 continue
-            if self._fault_upstreams(svc, table):
+            if svc in blocked:  # 仍有故障上游 -> 继续暂缓
                 continue
-            if self._notify(svc, reason):
+            if self._notify(svc, REASON_UPSTREAM_RECOVERED):
                 sent.append(svc)
         return sent
 
@@ -232,7 +336,7 @@ class AlertCenter:
             return {"ok": False, "error": "服务名不能为空"}
         with self._lock:
             self.status[service] = STATUS_FAULT
-            bad = sorted(self._fault_upstreams(service, self.active_table))
+            bad = sorted(self._fault_upstreams(service, self._active_graph))
             if bad:
                 # 有故障上游 -> 暂缓通知
                 return {"ok": True, "service": service, "notified": False, "suppressed_by": bad}
@@ -247,14 +351,18 @@ class AlertCenter:
             self.status[service] = STATUS_OK
             # 故障episode结束，下次故障可重新通知
             self.notified.discard(service)
-            # 上游恢复后，为仍在故障且已无故障上游的服务补发
-            sent = self._catch_up(self.active_table, REASON_UPSTREAM_RECOVERED)
+            # 只为该服务的直接/间接下游重新判断是否补发（无关链路不查）
+            sent = self._catch_up_downstreams(service, self._active_graph)
             return {"ok": True, "recovered": service, "catch_up": sent}
 
     # ---- 依赖表：提交校验 -> 待确认 -> 确认启用 ----
 
     def submit_table(self, text: str) -> dict:
-        """校验并暂存依赖表。校验/待确认期间告警仍按原表处理。"""
+        """校验并暂存依赖表。
+
+        校验/待确认期间告警仍按原表处理；待确认表的反向依赖索引在此
+        一并构建备好，确认时无需再做图计算（环检测除外）。
+        """
         try:
             deps = parse_table_text(text)
         except TableFormatError as exc:
@@ -263,7 +371,7 @@ class AlertCenter:
         if cycle:
             return {"ok": False, "error": "依赖表存在环，拒绝提交", "cycle": cycle}
         with self._lock:
-            self.pending_table = deps
+            self._pending_graph = DependencyGraph(deps)
             return {
                 "ok": True,
                 "services": len(deps),
@@ -274,18 +382,19 @@ class AlertCenter:
     def confirm_table(self) -> dict:
         """确认启用待确认的依赖表。
 
-        成功：按整份新表 + 当前故障状态计算补发通知，然后原子切换。
+        成功：按整份新表 + 当前故障状态计算补发通知，然后新表（含其
+        依赖索引）、后续上报所用依赖数据与本次补发在锁内原子切换。
         失败：沿用原表，本次换表不留下任何通知。
         """
         with self._lock:
-            if self.pending_table is None:
+            if self._pending_graph is None:
                 return {"ok": False, "error": "没有待确认的依赖表"}
-            candidate = self.pending_table
+            candidate = self._pending_graph
 
             # 确认时再次校验；失败则沿用原表，且不做任何状态变更（不留通知）
-            cycle = find_cycle(candidate)
+            cycle = find_cycle(candidate.deps)
             if cycle:
-                self.pending_table = None
+                self._pending_graph = None
                 return {"ok": False, "error": "依赖表存在环，启用失败，已沿用原表", "cycle": cycle}
 
             # 先算后改：按新表与当时的故障状态决定补发对象
@@ -297,18 +406,18 @@ class AlertCenter:
                 and not self._fault_upstreams(svc, candidate)
             ]
 
-            # 原子提交：换表 + 补发
-            self.active_table = candidate
-            self.pending_table = None
-            for svc in candidate:
+            # 原子提交：换表（含反向索引）+ 补发
+            self._active_graph = candidate
+            self._pending_graph = None
+            for svc in candidate.deps:
                 self.status.setdefault(svc, STATUS_OK)
             sent = [svc for svc in targets if self._notify(svc, REASON_TABLE_SWITCH)]
             return {"ok": True, "message": "新依赖表已启用", "catch_up": sent}
 
     def discard_pending_table(self) -> dict:
         with self._lock:
-            had = self.pending_table is not None
-            self.pending_table = None
+            had = self._pending_graph is not None
+            self._pending_graph = None
             return {"ok": True, "discarded": had}
 
     # ---- 收件箱与状态快照 ----
@@ -330,15 +439,15 @@ class AlertCenter:
                 }
                 if self.status[name] == STATUS_FAULT and name not in self.notified:
                     entry["suppressed_by"] = sorted(
-                        self._fault_upstreams(name, self.active_table)
+                        self._fault_upstreams(name, self._active_graph)
                     )
                 services.append(entry)
             return {
                 "services": services,
-                "active_table": {k: sorted(v) for k, v in sorted(self.active_table.items())},
+                "active_table": {k: sorted(v) for k, v in sorted(self._active_graph.deps.items())},
                 "pending_table": (
-                    {k: sorted(v) for k, v in sorted(self.pending_table.items())}
-                    if self.pending_table is not None
+                    {k: sorted(v) for k, v in sorted(self._pending_graph.deps.items())}
+                    if self._pending_graph is not None
                     else None
                 ),
                 "inbox": [asdict(n) for n in reversed(self.inbox)],

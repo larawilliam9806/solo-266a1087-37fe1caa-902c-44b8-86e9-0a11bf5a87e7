@@ -249,3 +249,147 @@ def test_http_end_to_end():
     assert r.status_code == 400
 
     assert client.post("/api/fault", json={"service": ""}).status_code == 400
+
+
+# ---------------------------------------------- 恢复只重判直接/间接下游
+def test_recovery_only_reevaluates_its_downstream_chain():
+    # 两条互不相关的链路：a -> x，b -> y
+    c = AlertCenter()
+    c.submit_table("a -> x\nb -> y")
+    c.confirm_table()
+    c.report_fault("x")
+    c.report_fault("a")   # 被 x 抑制
+    c.report_fault("y")
+    c.report_fault("b")   # 被 y 抑制
+    r = c.report_recovery("x")
+    assert r["catch_up"] == ["a"]          # 只重判 x 的下游
+    # 无关链路上的 b 不被重新判断，仍被 y 压住
+    st = {s["name"]: s for s in c.snapshot()["services"]}
+    assert st["b"]["notified"] is False
+    assert st["b"]["suppressed_by"] == ["y"]
+
+
+def test_recovery_of_leaf_or_unknown_service_has_no_catch_up(center):
+    center.report_fault("db")
+    center.report_fault("web")  # 被抑制
+    # disk 没有下游（本图中），恢复它不触发任何补发判断
+    assert center.report_recovery("disk")["catch_up"] == []
+    # 未出现在表中的服务恢复，同样无下游可查
+    assert center.report_recovery("stranger")["catch_up"] == []
+    assert "web" not in inbox_services(center)
+
+
+def test_partial_recovery_keeps_downstream_suppressed_until_chain_clears():
+    # 菱形共用上游：a/b -> x -> u
+    c = AlertCenter()
+    c.submit_table("a -> x\nb -> x\nx -> u")
+    c.confirm_table()
+    c.report_fault("u")
+    c.report_fault("x")  # 被 u 抑制
+    c.report_fault("a")  # 被 x/u 抑制
+    c.report_fault("b")  # 被 x/u 抑制
+    r = c.report_recovery("u")
+    # u 恢复后 x 已无故障上游 -> 补发 x；a/b 仍有故障上游 x -> 继续暂缓
+    assert r["catch_up"] == ["x"]
+    r = c.report_recovery("x")
+    assert set(r["catch_up"]) == {"a", "b"}
+    assert inbox_services(c).count("a") == 1
+    assert inbox_services(c).count("b") == 1
+
+
+# ---------------------------------------------- 同一次上报共用上游只遍历一次
+def test_shared_upstream_chain_traversed_once_per_report():
+    c = AlertCenter()
+    c.submit_table("a -> x\nb -> x\nx -> u")
+    c.confirm_table()
+    c.report_fault("u")
+    c.report_fault("x")
+    c.report_fault("a")
+    c.report_fault("b")
+
+    g = c._active_graph
+    cls = type(g)
+    closure_orig, blocked_orig = cls.downstream_closure, cls.blocked_downstreams
+    calls = {"closure": 0, "blocked": 0}
+
+    def closure_spy(self, service):
+        calls["closure"] += 1
+        return closure_orig(self, service)
+
+    def blocked_spy(self, status, scope=None):
+        calls["blocked"] += 1
+        return blocked_orig(self, status, scope)
+
+    cls.downstream_closure = closure_spy
+    cls.blocked_downstreams = blocked_spy
+    try:
+        r = c.report_recovery("u")
+    finally:
+        cls.downstream_closure = closure_orig
+        cls.blocked_downstreams = blocked_orig
+    # 一次恢复上报：下游闭包一次、全图故障传播一次，不按下游逐个重复遍历
+    assert calls == {"closure": 1, "blocked": 1}
+    assert r["catch_up"] == ["x"]
+
+
+def test_resident_indexes_are_linear_in_vertices_and_edges():
+    from app.alert_core import DependencyGraph
+
+    c = AlertCenter()
+    c.submit_table("web -> db\ncache -> db\ndb -> disk")
+    c.confirm_table()
+    g = c._active_graph
+    # 常驻结构只有正向/反向两份邻接表，不保存传递闭包
+    assert DependencyGraph.__slots__ == ("deps", "reverse")
+    v = len(g.deps)
+    e = sum(len(ups) for ups in g.deps.values())
+    assert v == 4 and e == 3
+    assert len(g.reverse) == v                       # 每服务一条反向桶
+    assert sum(len(downs) for downs in g.reverse.values()) == e  # 每边出现一次
+    # 反向索引语义：db 的直接下游是 web/cache，disk 的直接下游是 db
+    assert g.reverse["db"] == {"web", "cache"}
+    assert g.reverse["disk"] == {"db"}
+    assert g.reverse["web"] == set()
+
+
+# ---------------------------------------------- 待确认表在提交时即备好索引
+def test_pending_graph_index_prepared_and_isolated_from_active(center):
+    assert center.submit_table("web\ndb")["ok"]
+    pending = center._pending_graph
+    assert pending is not None
+    # 反向依赖数据已随提交备好，确认时无需再建
+    assert set(pending.reverse) == {"web", "db"}
+    assert all(v == set() for v in pending.reverse.values())
+    # 待确认期间上报仍走原表（原表索引保持不变）
+    center.report_fault("db")
+    r = center.report_fault("web")
+    assert r["notified"] is False and r["suppressed_by"] == ["db"]
+    assert center._active_graph.deps["web"] == {"db"}
+
+
+def test_confirm_switches_graph_atomically_and_uses_new_index(center):
+    center.report_fault("db")
+    center.report_fault("web")  # 原表下抑制
+    assert center.submit_table("web\ncache -> db\ndb")["ok"]
+    candidate = center._pending_graph
+    r = center.confirm_table()
+    assert r["ok"] and r["catch_up"] == ["web"]
+    # 新表与其索引一并成为后续上报使用的依赖数据
+    assert center._active_graph is candidate
+    assert center._active_graph.reverse["db"] == {"cache"}
+    assert center._pending_graph is None
+
+
+def test_failed_switch_keeps_old_graph_indexes(center):
+    center.report_fault("db")
+    center.report_fault("web")
+    old_graph = center._active_graph
+    center.pending_table = {"web": {"db"}, "db": {"web"}}  # 注入环表
+    r = center.confirm_table()
+    assert r["ok"] is False
+    # 原表及其反向索引完整沿用
+    assert center._active_graph is old_graph
+    assert center._active_graph.reverse["db"] == {"web", "cache"}
+    center.report_recovery("db")
+    assert "web" in inbox_services(center)
+
